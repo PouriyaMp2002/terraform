@@ -1,0 +1,32 @@
+name: Project 01 - Terraform Delivery
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'terraform-governance/**'
+      - '.github/workflows/terraform-plan.yml'
+      - '.github/workflows/terraform-apply.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: project-01-terraform-delivery
+  cancel-in-progress: false
+
+jobs:
+  delivery:
+    name: Delivery (${{ matrix.target }})
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [dev, prod]
+    uses: ./.github/workflows/terraform-apply.yml
+    with:
+      target: ${{ matrix.target }}
+    secrets:
+      TF_PLAN_ENCRYPTION_KEY: ${{ secrets.TF_PLAN_ENCRYPTION_KEY }}

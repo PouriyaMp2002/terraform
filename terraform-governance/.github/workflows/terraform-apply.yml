@@ -1,0 +1,195 @@
+name: Project 01 - Terraform Environment Delivery
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        required: true
+        type: string
+    secrets:
+      TF_PLAN_ENCRYPTION_KEY:
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  TF_IN_AUTOMATION: 'true'
+  TF_INPUT: 'false'
+
+jobs:
+  plan:
+    name: Plan (${{ inputs.target }})
+    if: github.ref == 'refs/heads/main' && (inputs.target == 'dev' || inputs.target == 'prod')
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.target }}-plan
+    defaults:
+      run:
+        shell: bash
+        working-directory: terraform-governance/live/${{ inputs.target }}/ec2
+    outputs:
+      exit_code: ${{ steps.plan.outputs.exit_code }}
+      artifact_name: ${{ steps.encrypt.outputs.artifact_name }}
+      plan_hash: ${{ steps.encrypt.outputs.plan_hash }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e
+        with:
+          terraform_version: ${{ vars.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Authenticate to AWS (plan role)
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/terraform-${{ inputs.target }}-plan
+          aws-region: ${{ vars.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - name: Terraform Init and Validate
+        run: |
+          terraform init -input=false -lockfile=readonly
+          terraform validate -no-color
+
+      - name: Terraform Plan
+        id: plan
+        run: |
+          umask 077
+          code=0
+          terraform plan -input=false -no-color -lock-timeout=60s \
+            -detailed-exitcode -out="$RUNNER_TEMP/tfplan" \
+            > "$RUNNER_TEMP/plan.log" 2>&1 || code=$?
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          case "$code" in
+            0) echo 'No changes required.' >> "$GITHUB_STEP_SUMMARY" ;;
+            2) echo 'Changes detected. Review the saved plan before approval.' >> "$GITHUB_STEP_SUMMARY" ;;
+            *) echo '::error::Terraform plan failed. Inspect locally using the same commit and inputs.'; exit 1 ;;
+          esac
+          echo "Commit: $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Safety check and action summary
+        if: steps.plan.outputs.exit_code == '2'
+        run: |
+          umask 077
+          terraform show -json "$RUNNER_TEMP/tfplan" > "$RUNNER_TEMP/plan.json"
+          jq -r '.resource_changes[]? | select(.change.actions != ["no-op"]) |
+            "\(.address): \(.change.actions | join(", "))"' "$RUNNER_TEMP/plan.json" |
+            tee -a "$GITHUB_STEP_SUMMARY"
+          if ! jq -e 'all(.resource_changes[]?;
+            .change.actions == ["no-op"] or
+            .change.actions == ["read"] or
+            .change.actions == ["update"]
+          )' "$RUNNER_TEMP/plan.json" > /dev/null; then
+            echo '::error::Plan contains prohibited resource actions.'
+            exit 1
+          fi
+
+      - name: Encrypt saved plan
+        if: steps.plan.outputs.exit_code == '2'
+        id: encrypt
+        env:
+          PLAN_KEY: ${{ secrets.TF_PLAN_ENCRYPTION_KEY }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          umask 077
+          : "${PLAN_KEY:?Missing environment encryption key}"
+          printf '%s\n' "$PLAN_KEY" | gpg --batch --yes --pinentry-mode loopback \
+            --passphrase-fd 0 --cipher-algo AES256 --symmetric \
+            --output "$RUNNER_TEMP/tfplan.gpg" "$RUNNER_TEMP/tfplan"
+          echo "artifact_name=tfplan-${TARGET}-${GITHUB_SHA}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+          echo "plan_hash=$(sha256sum "$RUNNER_TEMP/tfplan" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload encrypted plan
+        if: steps.plan.outputs.exit_code == '2'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ steps.encrypt.outputs.artifact_name }}
+          path: ${{ runner.temp }}/tfplan.gpg
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Cleanup
+        if: always()
+        run: rm -f "$RUNNER_TEMP/tfplan" "$RUNNER_TEMP/tfplan.gpg" "$RUNNER_TEMP/plan.log" "$RUNNER_TEMP/plan.json"
+
+  apply:
+    name: Apply (${{ inputs.target }})
+    needs: plan
+    if: github.ref == 'refs/heads/main' && needs.plan.outputs.exit_code == '2'
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.target == 'prod' && 'production' || 'development' }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: terraform-governance/live/${{ inputs.target }}/ec2
+    steps:
+      - name: Checkout same commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e
+        with:
+          terraform_version: ${{ vars.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Download encrypted plan
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: ${{ needs.plan.outputs.artifact_name }}
+          path: ${{ runner.temp }}
+
+      - name: Decrypt and verify saved plan
+        env:
+          PLAN_KEY: ${{ secrets.TF_PLAN_ENCRYPTION_KEY }}
+          EXPECTED_HASH: ${{ needs.plan.outputs.plan_hash }}
+        run: |
+          umask 077
+          : "${PLAN_KEY:?Missing environment encryption key}"
+          : "${EXPECTED_HASH:?Missing plan hash}"
+          printf '%s\n' "$PLAN_KEY" | gpg --batch --yes --pinentry-mode loopback \
+            --passphrase-fd 0 --output "$RUNNER_TEMP/tfplan" \
+            --decrypt "$RUNNER_TEMP/tfplan.gpg"
+          printf '%s  %s\n' "$EXPECTED_HASH" "$RUNNER_TEMP/tfplan" | sha256sum --check --status
+
+      - name: Authenticate to AWS (apply role)
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/terraform-${{ inputs.target }}-apply
+          aws-region: ${{ vars.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - name: Terraform Init
+        run: terraform init -input=false -lockfile=readonly
+
+      - name: Verify latest main commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
+          if [[ "$latest" != "$GITHUB_SHA" ]]; then
+            echo '::error::Outdated commit. Generate and review a new plan.'
+            exit 1
+          fi
+
+      - name: Terraform Apply saved plan
+        run: |
+          umask 077
+          terraform apply -input=false -no-color -lock-timeout=60s \
+            "$RUNNER_TEMP/tfplan" > "$RUNNER_TEMP/apply.log" 2>&1 || {
+              echo '::error::Terraform apply failed. Inspect current state before retrying.'
+              exit 1
+            }
+          echo 'Deployment successful.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup
+        if: always()
+        run: rm -f "$RUNNER_TEMP/tfplan" "$RUNNER_TEMP/tfplan.gpg" "$RUNNER_TEMP/apply.log"
