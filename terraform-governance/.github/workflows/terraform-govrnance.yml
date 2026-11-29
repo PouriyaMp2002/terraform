@@ -1,0 +1,164 @@
+name: Project 01 - IAM and OIDC Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+
+env:
+  AWS_PAGER: ""
+  STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+
+jobs:
+  test-identity:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - role: dev-plan
+            environment: dev-plan
+            target: dev
+            operation: plan
+
+          - role: dev-apply
+            environment: development
+            target: dev
+            operation: apply
+
+          - role: prod-plan
+            environment: prod-plan
+            target: prod
+            operation: plan
+
+          - role: prod-apply
+            environment: production
+            target: prod
+            operation: apply
+
+    environment: ${{ matrix.environment }}
+
+    steps:
+      - name: Authenticate to AWS
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/terraform-${{ matrix.role }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: github-iam-test
+          mask-aws-account-id: true
+
+      - name: Verify AWS identity
+        env:
+          EXPECTED_ROLE: terraform-${{ matrix.role }}
+        run: |
+          ARN=$(aws sts get-caller-identity \
+            --query Arn --output text)
+
+          if [[ "$ARN" != *":assumed-role/$EXPECTED_ROLE/"* ]]; then
+            echo "Unexpected IAM role"
+            exit 1
+          fi
+
+          echo "Successfully assumed $EXPECTED_ROLE"
+
+      - name: Test authorized state access
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          aws s3api head-object \
+            --bucket "$STATE_BUCKET" \
+            --key "live/$TARGET/ec2/terraform.tfstate" \
+            > /dev/null
+
+          echo "Authorized state access successful"
+
+      - name: Test cross-environment state access
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [[ "$TARGET" == "dev" ]]; then
+            OTHER="prod"
+          else
+            OTHER="dev"
+          fi
+
+          if RESULT=$(aws s3api head-object \
+            --bucket "$STATE_BUCKET" \
+            --key "live/$OTHER/ec2/terraform.tfstate" 2>&1); then
+
+            echo "SECURITY FAILURE: Unauthorized access granted"
+            exit 1
+
+          elif grep -Eq '403|Forbidden|AccessDenied' <<< "$RESULT"; then
+
+            echo "SUCCESS: Cross-environment access denied"
+
+          else
+            echo "Unexpected AWS error"
+            exit 1
+          fi
+
+      - name: Test infrastructure read permissions
+        run: |
+          aws ec2 describe-instances > /dev/null
+
+          echo "Infrastructure read successful"
+    
+      - name: Test EC2 tag authorization
+        env:
+          TARGET: ${{ matrix.target }}
+          OPERATION: ${{ matrix.operation }}
+        run: |
+          if [[ "$TARGET" == "dev" ]]; then
+            OTHER="prod"
+          else
+            OTHER="dev"
+          fi
+
+          for ENVIRONMENT in "$TARGET" "$OTHER"; do
+
+            INSTANCE_ID=$(aws ec2 describe-instances \
+              --filters \
+                "Name=tag:Environment,Values=$ENVIRONMENT" \
+                "Name=tag:Project,Values=terraform-governance" \
+                "Name=instance-state-name,Values=running,stopped" \
+              --query 'Reservations[].Instances[].InstanceId' \
+              --output text)
+
+            if [[ ! "$INSTANCE_ID" =~ ^i-[0-9a-f]+$ ]]; then
+              echo "Expected exactly one instance in $ENVIRONMENT"
+              exit 1
+            fi
+
+            if RESULT=$(aws ec2 create-tags \
+              --resources "$INSTANCE_ID" \
+              --tags Key=LockTest,Value=github-test \
+              --dry-run 2>&1); then
+
+              echo "Unexpected dry-run response"
+              exit 1
+            fi
+
+            if [[ "$OPERATION" == "apply" && "$ENVIRONMENT" == "$TARGET" ]]; then
+
+              if [[ "$RESULT" == *"DryRunOperation"* ]]; then
+                echo "SUCCESS: Authorized tag operation"
+              else
+                echo "FAILURE: Expected permission was denied"
+                exit 1
+              fi
+
+            else
+
+              if [[ "$RESULT" == *"UnauthorizedOperation"* ]]; then
+                echo "SUCCESS: Unauthorized operation denied"
+              else
+                echo "FAILURE: Unexpected authorization result"
+                exit 1
+              fi
+
+            fi
+          done
