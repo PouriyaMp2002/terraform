@@ -1,0 +1,11 @@
+.terraform/
+*.tfstate
+*.tfstate.*
+
+.terraform-state-backup/
+terraform-state-backup/
+tfplan
+*.tfplan
+
+*.log
+.env
